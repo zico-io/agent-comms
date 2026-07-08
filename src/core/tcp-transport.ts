@@ -627,6 +627,16 @@ export class TcpTransport implements MeshTransport {
 
     if (msg.method === "become_coordinator") {
       this.events.onBecomeCoordinator(msg.peerList);
+    } else if (msg.method === "peer_list") {
+      // Topology announcements can arrive over a data link (the coordinator
+      // broadcasts them to its dialed peer connections), not just the
+      // coordinator control socket. Action them here too so peers dial any
+      // peer they are missing — otherwise a peer only ever connects to the
+      // peers present in its one-time initial peer_list and never learns
+      // later joiners.
+      this.events.onPeerList(msg.peers);
+    } else if (msg.method === "peer_joined") {
+      this.events.onPeerJoined(msg.peer);
     } else {
       this.events.onMessage(handle, msg);
     }

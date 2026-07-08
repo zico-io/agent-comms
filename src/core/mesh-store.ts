@@ -52,6 +52,17 @@ import type { ListenerInfo, ListenerPolicy } from "./transport.js";
 const DEFAULT_COORDINATOR_PORT = 19876;
 const COORDINATOR_HOST = "127.0.0.1";
 
+// How many times init() retries the connect→become cycle before degrading to
+// an isolated island. Concurrent startup (a whole fleet at once) makes peers
+// race for the coordinator port; the losers get EADDRINUSE and must retry the
+// connect to join the winner rather than give up. Bounded so a genuinely dead
+// orphan holding the port still degrades instead of spinning.
+const MAX_JOIN_ATTEMPTS = 5;
+const JOIN_BACKOFF_MS = 150;
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
 // ---------------------------------------------------------------------------
 // MeshStore
 // ---------------------------------------------------------------------------
@@ -167,23 +178,35 @@ export class MeshStore implements CommsStore {
 
     // Try joining an existing mesh; fall back to becoming coordinator.
     //
-    // Single attempt: connect to an existing coordinator, or become one.
-    // If the coordinator port is occupied but unresponsive (e.g. an orphan
-    // process from a previous session), degrade gracefully instead of
-    // retrying. Retrying tls.connect after a failed handshake to a
-    // non-TLS endpoint can freeze the event loop (Node.js TLS session
-    // cache bug), so we only try once.
+    // Under concurrent startup (a whole fleet spawning at once) several peers
+    // race for the coordinator port: exactly one wins becomeCoordinator and the
+    // rest get EADDRINUSE. That EADDRINUSE means a coordinator now EXISTS, so we
+    // loop back and retry the connect instead of degrading to an isolated
+    // island (the bug that made co-located agents unable to see each other).
+    // Bounded with backoff so a genuinely dead orphan holding the port still
+    // degrades gracefully rather than spinning. Each connect attempt is
+    // self-limited by CONNECT_TIMEOUT_MS and destroys its socket on failure, so
+    // retrying is safe against the Node.js TLS session-cache freeze.
     let connected = false;
 
-    try {
-      await this.transport.connectToCoordinator(
-        COORDINATOR_HOST,
-        this.coordinatorPort,
-        this.peerId,
-        this.transport.dataPort,
-      );
-      connected = true;
-    } catch {
+    for (
+      let attempt = 0;
+      attempt < MAX_JOIN_ATTEMPTS && !connected;
+      attempt++
+    ) {
+      try {
+        await this.transport.connectToCoordinator(
+          COORDINATOR_HOST,
+          this.coordinatorPort,
+          this.peerId,
+          this.transport.dataPort,
+        );
+        connected = true;
+        break;
+      } catch {
+        // No reachable coordinator yet — try to become one.
+      }
+
       try {
         await this.transport.becomeCoordinator(
           COORDINATOR_HOST,
@@ -191,13 +214,18 @@ export class MeshStore implements CommsStore {
         );
         this.startStaleCheck();
         connected = true;
+        break;
       } catch (coordErr) {
         const msg =
           coordErr instanceof Error ? coordErr.message : String(coordErr);
         if (!msg.includes("EADDRINUSE")) {
           throw coordErr;
         }
-        // EADDRINUSE — port held by an unresponsive process. Degrade.
+        // EADDRINUSE — another peer won the race (or a stale orphan holds the
+        // port). Back off and retry the connect on the next iteration.
+        if (attempt < MAX_JOIN_ATTEMPTS - 1) {
+          await sleep(JOIN_BACKOFF_MS * (attempt + 1));
+        }
       }
     }
 
@@ -1282,7 +1310,38 @@ export class MeshStore implements CommsStore {
     if (this.staleCheckTimer) return;
     this.staleCheckTimer = setInterval(() => {
       void this.probeStaleAgents();
+      void this.resyncMesh();
     }, 5000);
+  }
+
+  /**
+   * Coordinator-only self-healing tick. Under concurrent joins a one-shot
+   * `peer_joined` announcement can miss peers still mid-handshake, leaving the
+   * mesh partially connected and agents unable to see each other. The
+   * coordinator authoritatively knows every peer and all state, so each tick it
+   * re-broadcasts:
+   *   1. the full peer list, so peers dial any peer they are missing
+   *      (connectToPeer is idempotent) — restores connectivity for delivery;
+   *   2. its full state, which peers merge (never clobber) — restores presence
+   *      even where an agent_upsert was missed on an existing connection.
+   * ponytail: full-state resync is O(state) per tick — fine for a local agent
+   * fleet; switch to a version/delta sync if meshes ever grow large.
+   */
+  private async resyncMesh(): Promise<void> {
+    if (this.peerInfo.size <= 1) return;
+    await this.transport.broadcast({
+      method: "peer_list",
+      peers: [...this.peerInfo.values()],
+    });
+    await this.transport.broadcast({
+      method: "state_sync",
+      state: {
+        agents: Object.fromEntries(this.agents),
+        rooms: Object.fromEntries(this.rooms),
+        messages: Object.fromEntries(this.messages),
+        dms: Object.fromEntries(this.dms),
+      },
+    });
   }
 
   private stopStaleCheck(): void {
